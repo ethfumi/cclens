@@ -365,21 +365,25 @@ fn optimize(
     Ok(())
 }
 
-/// Write `contents` to a uniquely-named file in the temp dir, readable only by
-/// the current user (`0600`). Used for the optimization briefing, which may hold
-/// sensitive paths/excerpts and must not sit on argv or be world-readable.
+/// Write `contents` to a uniquely-named file in the temp dir. Used for the
+/// optimization briefing, which may hold sensitive paths/excerpts and must not
+/// sit on argv or be world-readable.
+///
+/// On unix the file is created with `0600`. On Windows it inherits the ACL of
+/// the temp directory, which under the default per-user `%LOCALAPPDATA%\Temp`
+/// keeps it out of reach of other unprivileged users.
 fn write_private_tempfile(contents: &str) -> Result<PathBuf> {
     use std::io::Write;
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
 
     let mut path = std::env::temp_dir();
     path.push(format!("cclens-briefing-{}.md", std::process::id()));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(&path)?;
     file.write_all(contents.as_bytes())?;
     Ok(path)
 }
