@@ -365,21 +365,25 @@ fn optimize(
     Ok(())
 }
 
-/// Write `contents` to a uniquely-named file in the temp dir, readable only by
-/// the current user (`0600`). Used for the optimization briefing, which may hold
-/// sensitive paths/excerpts and must not sit on argv or be world-readable.
+/// Write `contents` to a uniquely-named file in the temp dir. Used for the
+/// optimization briefing, which may hold sensitive paths/excerpts and must not
+/// sit on argv or be world-readable.
+///
+/// On unix the file is created with `0600`. On Windows it inherits the ACL of
+/// the temp directory, which under the default per-user `%LOCALAPPDATA%\Temp`
+/// keeps it out of reach of other unprivileged users.
 fn write_private_tempfile(contents: &str) -> Result<PathBuf> {
     use std::io::Write;
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
 
     let mut path = std::env::temp_dir();
     path.push(format!("cclens-briefing-{}.md", std::process::id()));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(&path)?;
     file.write_all(contents.as_bytes())?;
     Ok(path)
 }
@@ -1009,12 +1013,19 @@ fn preamble(format: Format, text: &str) {
     }
 }
 
-/// Shorten an absolute path under $HOME to `~/…` for display.
+/// Shorten an absolute path under the home directory to `~/…` for display.
 fn tilde_path(path: &str) -> String {
-    match std::env::var("HOME") {
-        Ok(home) if !home.is_empty() => match path.strip_prefix(&home) {
+    shorten_to_tilde(path, home_dir().as_deref())
+}
+
+/// The shortening itself, split from the environment lookup so it stays pure
+/// and testable. A separator has to follow the prefix, so `/home/meta` is not
+/// mistaken for something under `/home/me`.
+fn shorten_to_tilde(path: &str, home: Option<&str>) -> String {
+    match home {
+        Some(home) if !home.is_empty() => match path.strip_prefix(home) {
             Some("") => "~".to_string(),
-            Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+            Some(rest) if rest.starts_with(['/', '\\']) => format!("~{rest}"),
             _ => path.to_string(),
         },
         _ => path.to_string(),
@@ -2195,8 +2206,32 @@ fn default_projects_dir() -> Result<PathBuf> {
     Ok(claude_home()?.join("projects"))
 }
 
+/// The user's home directory. `HOME` wins where it is set, so unix keeps its
+/// existing behaviour; Windows does not set it by default, so fall back to
+/// `USERPROFILE` there.
+///
+/// The directory check only bites on Windows, where a shell like Git Bash
+/// exports a POSIX-style `HOME` (`/c/Users/…`) that a native binary cannot
+/// resolve. Taking it at face value would silently look for transcripts in a
+/// path that does not exist.
+fn home_dir() -> Option<String> {
+    for key in ["HOME", "USERPROFILE"] {
+        let Ok(value) = std::env::var(key) else {
+            continue;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        if cfg!(windows) && !Path::new(&value).is_dir() {
+            continue;
+        }
+        return Some(value);
+    }
+    None
+}
+
 fn claude_home() -> Result<PathBuf> {
-    let home = std::env::var("HOME").context("HOME is not set")?;
+    let home = home_dir().context("neither HOME nor USERPROFILE points at a directory")?;
     Ok(PathBuf::from(home).join(".claude"))
 }
 
@@ -2359,5 +2394,45 @@ mod tests {
         );
         // Idempotent: an already-folded root stays put.
         assert_eq!(normalize_root("/tmp/example/repo"), "/tmp/example/repo");
+    }
+
+    #[test]
+    fn shorten_to_tilde_replaces_the_home_prefix() {
+        assert_eq!(
+            shorten_to_tilde("/Users/me/.claude", Some("/Users/me")),
+            "~/.claude"
+        );
+        // The home directory itself collapses to a bare tilde.
+        assert_eq!(shorten_to_tilde("/Users/me", Some("/Users/me")), "~");
+    }
+
+    #[test]
+    fn shorten_to_tilde_accepts_a_backslash_separator() {
+        assert_eq!(
+            shorten_to_tilde(r"C:\Users\me\.claude", Some(r"C:\Users\me")),
+            r"~\.claude"
+        );
+    }
+
+    #[test]
+    fn shorten_to_tilde_leaves_paths_outside_home_alone() {
+        assert_eq!(shorten_to_tilde("/tmp/x", Some("/Users/me")), "/tmp/x");
+        // A sibling that merely shares the prefix is not under home.
+        assert_eq!(
+            shorten_to_tilde("/Users/meta/x", Some("/Users/me")),
+            "/Users/meta/x"
+        );
+    }
+
+    #[test]
+    fn shorten_to_tilde_passes_the_path_through_without_a_home() {
+        assert_eq!(
+            shorten_to_tilde("/Users/me/.claude", None),
+            "/Users/me/.claude"
+        );
+        assert_eq!(
+            shorten_to_tilde("/Users/me/.claude", Some("")),
+            "/Users/me/.claude"
+        );
     }
 }
